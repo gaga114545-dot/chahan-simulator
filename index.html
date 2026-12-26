@@ -111,6 +111,10 @@
   .chip{background:rgba(16,11,7,.72);border:1.5px solid rgba(255,217,138,.55);color:#ffe9c4;border-radius:999px;
     padding:4px 12px;font-size:13px;font-weight:800;display:flex;align-items:center;gap:5px}
   .chip svg{width:17px;height:17px}
+  #resBreak{display:flex;gap:4px;justify-content:center;padding:0 10px;margin-bottom:8px}
+  #resBreak .chip{padding:3px 8px;font-size:12px;white-space:nowrap}
+  @media (max-height:600px),(max-width:340px){#resBreak .chip{padding:2px 5px;font-size:11px}#resChips{gap:4px}#resChips .chip{padding:2px 8px;font-size:11px}}
+  #resBreak .chip.worst{background:#b33a1e;border-color:#ffd9a8;color:#fff}
   #resBtns{display:flex;gap:12px;padding-bottom:calc(18px + max(env(safe-area-inset-bottom,0px),var(--bottom-padding,0px)))}
   #againBtn{font-size:19px;padding:14px 34px}
   #xBtn{background:#000;color:#fff;font-weight:900;font-size:17px;padding:14px 26px;border-radius:999px;border:2.5px solid rgba(255,255,255,.75);
@@ -175,6 +179,7 @@
     <div id="resScore">0<small>点</small></div>
     <div id="resCause"></div>
     <div class="spacer"></div>
+    <div id="resBreak" aria-label="減点の内訳"></div>
     <div id="resChips"></div>
     <div id="resBtns">
       <button id="againBtn" class="bigbtn">もう一回</button>
@@ -213,16 +218,38 @@ var ING = [
   {id:"onion", nm:"玉ねぎ",       color:"#e8d5e8", w:0.7, def:0},
   {id:"bacon", nm:"ベーコン",     color:"#d96a5a", w:1.1, def:0}
 ];
-var SEA = [
-  {id:"salt",   nm:"塩",           ideal:2, def:2, salty:1.0},
-  {id:"pepper", nm:"こしょう",     ideal:1, def:1, salty:0},
-  {id:"soy",    nm:"醤油",         ideal:1, def:1, salty:0.9},
-  {id:"chicken",nm:"鶏ガラ",       ideal:2, def:2, salty:0.5},
-  {id:"sesame", nm:"ごま油",       ideal:1, def:1, salty:0},
-  {id:"garlic", nm:"にんにく",     ideal:1, def:0, salty:0},
-  {id:"umami",  nm:"うま味",       ideal:1, def:0, salty:0.3}
+var SEA = [ // salty: 1段階あたりの塩気
+  {id:"salt",   nm:"塩",           def:2, salty:1.0},
+  {id:"pepper", nm:"こしょう",     def:1, salty:0},
+  {id:"soy",    nm:"醤油",         def:1, salty:0.9},
+  {id:"chicken",nm:"鶏ガラ",       def:2, salty:0.5},
+  {id:"sesame", nm:"ごま油",       def:1, salty:0},
+  {id:"garlic", nm:"にんにく",     def:0, salty:0},
+  {id:"umami",  nm:"うま味",       def:0, salty:0.3}
 ];
 var AMT = ["なし","少なめ","普通","多め"];
+
+/* ============ バランス調整値 ============
+   done は 0〜132（メーターの左端〜右端）。zone は画面の白枠（#doneZone 66%〜88%）と同じ位置。
+   白枠の位置をCSSで変えるときは zoneLo / zoneHi も合わせて変えること。 */
+var TUNE = {
+  doneMax:132, zoneLo:87, zoneHi:116, bestLo:96, bestHi:107,
+  doneRate:6.0,            // 火力100%のときの1秒あたりの焼け
+  tossCooldown:0.24,       // これより短い連続入力は無視（秒）
+  spillGap:0.55,           // これより速く振ると飛び散る
+  goodGap:0.85,            // 米が鍋に戻る間隔。これ以上あけると効果が最大
+  idleBurn:2.2,            // 振らずに置いてよい秒数（中火より強いとき）
+  hotBurn:82, wetHeat:35,  // これより強いと焦げ／弱いとベチャッ
+  tossMin:13, tossMax:24,  // 鍋返しの適正回数
+  aromaHeat:68             // 平均火力がこれ以上（表示が「強火」）だと香ばしい
+};
+var ITEMS = [ // 減点の上限。合計100点
+  {id:"para", nm:"パラパラ度", s:"パラパラ", max:25},
+  {id:"fire", nm:"焼け具合",   s:"焼け", max:30},
+  {id:"taste",nm:"味の濃さ",   s:"味", max:20},
+  {id:"ing",  nm:"具材",       s:"具", max:10},
+  {id:"toss", nm:"鍋返し",     s:"鍋返し", max:15}
+];
 
 /* ============ state ============ */
 var phase = "title"; // title | select | dropping | cook | result
@@ -230,7 +257,7 @@ var ingAmt = {}, seaAmt = {};
 ING.forEach(function(d){ ingAmt[d.id]=d.def; });
 SEA.forEach(function(d){ seaAmt[d.id]=d.def; });
 var heat = 55, para = 0, done = 0, burn = 0, soggy = 0, spilled = 0;
-var tosses = 0, lastToss = 0, cookStart = 0, resultData = null;
+var tosses = 0, lastToss = 0, cookTime = 0, heatSum = 0, burnIdle = 0, risk = "", resultData = null;
 var wokLift = 0, wokTilt = 0, dropT = 0;
 
 function $(id){ return document.getElementById(id); }
@@ -322,7 +349,7 @@ function refreshGrids(){
     b.querySelector(".badge").textContent = AMT[v];
   });
   var w=totalWeight();
-  $("weightNote").textContent = w>=6.5 ? "⚠ 鍋が重い！振りにくくなる" : (w>=5 ? "具だくさん。少し重い" : "");
+  $("weightNote").textContent = w>=6.5 ? "⚠ 鍋が重い！振りにくくなる" : (w>=5 ? "具だくさん。少し重い・味は濃いめに" : "");
 }
 buildGrid($("ingGrid"), ING, ingAmt, 2, false);
 buildGrid($("seaGrid"), SEA, seaAmt, 3, true);
@@ -605,15 +632,14 @@ function toast(msg){
 }
 function toss(strength){
   if(phase!=="cook") return;
-  var now=performance.now();
-  var gap=now-lastToss;
-  if(gap<240) return;
-  lastToss=now; tosses++;
+  var gap=cookTime-lastToss;
+  if(tosses>0 && gap<TUNE.tossCooldown) return;
+  lastToss=cookTime; tosses++;
   var w=totalWeight();
   var heavy=clamp((w-3.2)*0.09,0,0.45); // heavy wok: weaker toss
   var eff=clamp(strength,0.35,1.4)*(1-heavy);
   var g=wokGeom();
-  var spillNow = gap<620 && tosses>1;
+  var spillNow = gap<TUNE.spillGap && tosses>1;
   grains.forEach(function(gr){
     if(Math.random()<0.72){
       gr.air=true;
@@ -626,15 +652,19 @@ function toss(strength){
     }
   });
   wokLift=16*eff+6; wokTilt=-0.06*eff;
-  var gain=(5.5+eff*6)*(heat>45?1.15:heat<25?0.55:0.9)*(1-para/160);
+  // 効き目 = 振りの強さ × 火力 × 間隔。パラパラに近いほど伸びにくい
+  var heatF=clamp(0.35+(heat-20)*0.0155,0.25,1);
+  var rhythm=tosses===1?1:clamp(0.45+(gap-TUNE.spillGap)/(TUNE.goodGap-TUNE.spillGap)*0.55,0,1);
+  var before=para, gain=spillNow?0:9.8*(0.45+0.55*Math.min(eff,1.1))*heatF*rhythm*(1-para/125);
   para=clamp(para+gain,0,100);
   if(spillNow){
     spilled+=2.5; para=clamp(para-1.5,0,100);
     toast("飛び散った！"); sndSpill();
   } else {
     sndToss(eff);
-    if(para>82 && para-gain<=82) toast("パラパラ！");
-    else if(eff>1.05) toast("いい鍋返し！");
+    if(para>82 && before<=82) toast("パラパラ！");
+    else if(eff>0.95 && rhythm===1) toast("いい鍋返し！");
+    if(!muted && navigator.vibrate) navigator.vibrate(12);
   }
   spawnSteam(4);
   updateHud();
@@ -656,11 +686,22 @@ function stepGrains(){
 }
 function updateCook(dt){
   if(phase!=="cook") return;
-  var rate=(heat/100)*6.0; // ideal zone in ~20-28s depending on heat
-  done+=rate*dt;
-  if(heat>82) burn=clamp(burn+(heat-82)*0.95*dt,0,100);
-  if(heat<34) soggy=clamp(soggy+(34-heat)*0.85*dt,0,100);
-  if(heat<30) para=clamp(para-1.1*dt,0,100);
+  cookTime+=dt; heatSum+=heat*dt;
+  done+=(heat/100)*TUNE.doneRate*dt;
+  risk="";
+  var warm=clamp(done/40,0,1), idle=cookTime-lastToss-TUNE.idleBurn;
+  // 振らずに置くと鍋底から焦げる（火が強いほど速い）
+  if(idle>0 && heat>45){
+    var ib=(heat-45)*0.10*Math.min(idle,3)*warm*dt;
+    burn+=ib; burnIdle+=ib; if(warm>0.7) risk="burn";
+  }
+  if(heat>TUNE.hotBurn){ burn+=(heat-TUNE.hotBurn)*0.6*(0.4+0.6*warm)*dt; if(warm>0.7) risk="burn"; }
+  if(done>TUNE.zoneHi) burn+=3*dt;
+  burn=clamp(burn,0,100);
+  // 弱火で水っぽくなり、強めの火で水分が飛ぶ
+  if(heat<TUNE.wetHeat){ soggy+=(TUNE.wetHeat-heat)*0.28*dt; para=clamp(para-0.8*dt,0,100); if(soggy>8) risk="wet"; }
+  else if(heat>55) soggy-=(heat-55)*0.15*dt;
+  soggy=clamp(soggy,0,100);
   if(Math.random()<heat/100*0.5) spawnSteam(1);
   if(heat>60 && Math.random()<0.35){
     var g=wokGeom();
@@ -668,75 +709,148 @@ function updateCook(dt){
   }
   if(sizzleGain) sizzleGain.gain.value += ((heat/100)*0.14 - sizzleGain.gain.value)*0.08;
   updateHud();
-  if(done>=132) finish(true);
+  if(done>=TUNE.doneMax) finish();
 }
 function heatLabel(){
   if(heat<18) return "弱火"; if(heat<42) return "弱めの中火";
   if(heat<68) return "中火"; if(heat<88) return "強火"; return "最強火🔥";
 }
 function doneLabel(){
-  if(done<30) return "まだ生"; if(done<58) return "温まってきた";
-  if(done<78) return "もう少し"; if(done<100) return "ちょうどいい！";
-  if(done<115) return "焼きすぎ注意"; return "焦げてる！";
+  if(done<=TUNE.zoneHi && risk==="burn") return "焦げそう！";
+  if(done<=TUNE.zoneHi && risk==="wet") return "水っぽい！";
+  if(done<35) return "まだ生"; if(done<65) return "温まってきた";
+  if(done<TUNE.zoneLo) return "もう少し"; if(done<=TUNE.zoneHi) return "ちょうどいい！";
+  if(done<124) return "焼きすぎ注意"; return "焦げてる！";
 }
 function updateHud(){
   $("paraNum").innerHTML=Math.round(para)+"<small>%</small>";
   $("paraFill").style.width=para+"%";
-  $("doneNeedle").style.left=clamp(done/132*100,0,100)+"%";
+  $("doneNeedle").style.left=clamp(done/TUNE.doneMax*100,0,100)+"%";
   $("doneState").textContent=doneLabel();
   $("heatNum").textContent=heatLabel();
   $("knobPtr").style.transform="rotate("+(-135+heat/100*270)+"deg)";
   $("knob").setAttribute("aria-valuenow",Math.round(heat));
-  $("finishBtn").classList.toggle("ready", done>=74&&done<=104&&para>=55);
+  $("finishBtn").classList.toggle("ready", done>=TUNE.bestLo&&done<=TUNE.bestHi&&para>=55);
 }
 
-/* scoring */
-function flavorScore(){
-  var s=100;
-  SEA.forEach(function(d){
-    var diff=Math.abs(seaAmt[d.id]-d.ideal);
-    s-=diff*diff*4.5+diff*3;
+/* ============ scoring ============
+   judge(): 100点からの減点式。項目ごとに整数で引き、合計がそのまま点数になる。 */
+function worstOf(list){ // [減点, 原因] の中でいちばん大きいもの
+  return list.reduce(function(a,b){ return b[0]>a[0]?b:a; });
+}
+function judge(){
+  var A=ingAmt, S=seaAmt, w=totalWeight(), kinds=variety();
+  var salty=0, seaSum=0; SEA.forEach(function(d){ salty+=S[d.id]*d.salty; seaSum+=S[d.id]; });
+  var saltDiff=salty-(2.9+0.5*w);        // 具が多いほど味も要る。0がちょうどいい
+  var avgHeat=cookTime>0?heatSum/cookTime:heat;
+  var veg=A.negi+A.peas+A.carrot+A.onion, meat=A.chashu+A.ebi+A.bacon;
+  var parts={};
+
+  // 1. パラパラ度
+  parts.para=[[(94-para)/56*25,
+    spilled>=12 ? "速く振りすぎて、米がほぐれなかった。" :
+    avgHeat<45  ? "火が弱くて、米がほぐれきらなかった。" :
+    tosses<TUNE.tossMin ? "鍋返しが足りず、米がくっついた。" :
+    w>=5 ? "具が重くて、米がほぐれきらなかった。" : "もっと大きく、間をあけて振るとほぐれる。"]];
+  // 2. 焼け具合
+  var under=Math.max(0,TUNE.bestLo-done)*0.6+Math.max(0,TUNE.zoneLo-done)*0.9;
+  var over=Math.max(0,done-TUNE.bestHi)*0.6+Math.max(0,done-TUNE.zoneHi)*0.9;
+  parts.fire=[
+    [under, done<TUNE.zoneLo ? "火を止めるのが早くて、焼けが足りない。" : "あとひと呼吸、焼きたかった。"],
+    [over, "火を止めるのが遅くて、焼きすぎた。"],
+    [burn*0.5, burnIdle>burn*0.5 ? "振らずに置いて、鍋底が焦げた。" : "火が強すぎて、焦げた。"],
+    [soggy*0.5, "火が弱くて、水分が飛ばなかった。"],
+    [clamp((TUNE.aromaHeat-avgHeat)*0.65,0,12), "火がおとなしくて、香ばしさが足りない。"]];
+  // 3. 味の濃さ
+  parts.taste=[
+    [clamp((saltDiff-0.3)*6,0,15), "調味料が多くて、しょっぱい。"],
+    [clamp((-saltDiff-0.3)*6,0,15), w>=3.5&&salty>=3 ? "具の量に、味付けが追いついていない。" : "調味料が少なくて、味がうすい。"],
+    [S.chicken+S.umami===0?3:0, "だしの旨みが足りない。"],
+    [S.pepper+S.sesame+S.garlic===0?2:0, "香りが足りない。"],
+    [S.sesame>=3?4:0, "ごま油が多くて、ギトギト。"],
+    [(S.pepper>=3?2:0)+(S.garlic>=3?2:0)+(S.umami>=3?2:0), "クセの強い調味料が、前に出すぎた。"]];
+  // 4. 具材のバランス
+  parts.ing=kinds===0 ? [[10,"具が入っていない。"]] : [
+    [[0,7,5,3,1,0,0,1,2][kinds], kinds<5?"具の種類がもう少し欲しい。":"具の種類が多すぎて、まとまらない。"],
+    [A.egg===0?3:0, "卵が入っていない。"],
+    [meat===0?2:0, "肉やエビの主役がいない。"],
+    [veg===0?2:0, "野菜の彩りがない。"],
+    [clamp((w-6.5)*1.2,0,6), "具が多すぎて、ご飯が負けた。"]];
+  // 5. 鍋返しの回数と飛び散り
+  parts.toss=[
+    [spilled*0.5, "速く振りすぎて、飛び散った。"],
+    [Math.max(0,TUNE.tossMin-tosses)*1.2, "鍋返しの回数が足りない。"],
+    [Math.max(0,tosses-TUNE.tossMax)*0.5, "鍋を振りすぎた。"]];
+
+  var total=100, minus={}, top=null, why="";
+  ITEMS.forEach(function(it){
+    var sum=0; parts[it.id].forEach(function(p){ sum+=Math.max(0,p[0]); });
+    var m=minus[it.id]=Math.round(clamp(sum,0,it.max));
+    total-=m;
+    if(m>0 && (!top || m>minus[top.id])){ top=it; why=worstOf(parts[it.id])[1]; }
   });
-  return clamp(s,0,100);
+  var name=pickName({A:A,S:S,w:w,kinds:kinds,veg:veg,meat:meat,seaSum:seaSum,saltDiff:saltDiff,avgHeat:avgHeat,total:total,minus:minus});
+  var cause=!top ? "減点なし。文句のつけようがない！" : "いちばん響いたのは「"+top.nm+"」。"+why;
+  return {score:total,name:name,cause:cause,minus:minus,top:top?top.id:null};
 }
-function ingScore(){
-  var s=52+variety()*8;
-  if(ingAmt.egg===0) s-=22;
-  if(ingAmt.negi>0) s+=5;
-  var w=totalWeight();
-  if(w>6.5) s-=(w-6.5)*9;
-  if(variety()<=1) s-=14;
-  return clamp(s,0,100);
+
+/* 失敗の名前: 当てはまる中で、減点がいちばん大きい項目のものを使う（同じ項目なら上が優先） */
+var FAIL_NAMES = [
+  ["炭チャーハン",           "fire", function(f){ return burn>=60||done>=TUNE.doneMax-1; }],
+  ["焦げチャーハン",         "fire", function(f){ return burn>=30||done>=124; }],
+  ["ほぼ生ごはん",           "fire", function(f){ return done<35; }],
+  ["ベチャベチャご飯",       "fire", function(f){ return soggy>=35||done<70; }],
+  ["お団子チャーハン",       "para", function(f){ return para<35; }],
+  ["味なしチャーハン",       "taste",function(f){ return f.seaSum===0; }],
+  ["味うすチャーハン",       "taste",function(f){ return f.saltDiff<=-2; }],
+  ["しょっぱいチャーハン",   "taste",function(f){ return f.saltDiff>=2; }],
+  ["床チャーハン",           "toss", function(f){ return spilled>=20; }],
+  ["具なしチャーハン",       "ing",  function(f){ return f.kinds===0; }],
+  ["はみ出しチャーハン","ing", function(f){ return f.w>=9.5; }]
+];
+/* 失敗でないときの名前: 上から順に、最初に当てはまったもの */
+var GOOD_NAMES = [
+  ["幻のチャーハン",         function(f){ return f.total>=100; }],
+  ["黄金チャーハン",         function(f){ return f.total>=88&&f.A.egg===2; }],
+  ["にんにく爆弾チャーハン", function(f){ return f.S.garlic===3; }],
+  ["ギトギトチャーハン",function(f){ return f.S.sesame===3; }],
+  ["胡椒ガツンチャーハン",function(f){ return f.S.pepper===3; }],
+  ["全部のせチャーハン",     function(f){ return f.total>=60&&f.kinds===8; }],
+  ["肉祭りチャーハン",       function(f){ return f.total>=60&&f.A.chashu===2&&f.A.bacon===2; }],
+  ["海老たっぷりチャーハン", function(f){ return f.total>=60&&f.A.ebi===2; }],
+  ["チャーシューチャーハン",function(f){ return f.total>=60&&f.A.chashu===2; }],
+  ["ベーコンチャーハン",function(f){ return f.total>=60&&f.A.bacon===2; }],
+  ["畑のチャーハン",         function(f){ return f.total>=60&&f.meat===0&&f.veg>=3; }],
+  ["たまごチャーハン",       function(f){ return f.total>=60&&f.A.egg>0&&f.meat===0&&f.kinds<=2; }],
+  ["焦がし醤油チャーハン",   function(f){ return f.total>=75&&f.S.soy>=2&&f.avgHeat>=TUNE.aromaHeat; }],
+  ["町中華の味",             function(f){ return f.total>=90; }],
+  ["五目チャーハン",         function(f){ return f.total>=75&&f.kinds>=5; }],
+  ["ネギ香るチャーハン",     function(f){ return f.total>=75&&f.A.negi===2; }],
+  ["パラパラチャーハン",     function(f){ return f.total>=75&&para>=80; }],
+  ["あと一歩チャーハン",     function(f){ return f.total>=75; }],
+  ["おうちチャーハン",       function(f){ return f.total>=60; }],
+  ["修行中チャーハン",       function(f){ return true; }]
+];
+function pickName(f){
+  var best=null;
+  FAIL_NAMES.forEach(function(n){ if(n[2](f) && (!best || f.minus[n[1]]>f.minus[best[1]])) best=n; });
+  if(best) return best[0];
+  return GOOD_NAMES.filter(function(n){ return n[1](f); })[0][0];
 }
-function finish(auto){
+function finish(){
   if(phase!=="cook") return;
   phase="result";
   if(sizzleGain) sizzleGain.gain.value=0;
-  var doneScore=clamp(100-Math.abs(done-86)*2.1,0,100);
-  var fl=flavorScore(), ig=ingScore();
-  var total=para*0.32+doneScore*0.30+fl*0.23+ig*0.15;
-  total-=burn*0.28+soggy*0.22+spilled*0.9;
-  total=Math.round(clamp(total,1,100));
+  var res=judge(), total=res.score, name=res.name, cause=res.cause;
 
-  var salty=0; SEA.forEach(function(d){ salty+=seaAmt[d.id]*d.salty; });
-  var name, cause;
-  if(burn>42){ name="焦げチャーハン"; cause="火が強すぎて、香ばしさを通り越した。"; }
-  else if(soggy>42||done<42){ name="ベチャベチャご飯"; cause="火が弱くて、水分が飛ばなかった。"; }
-  else if(spilled>14){ name="床チャーハン"; cause="振りすぎて、だいぶ飛び散った。"; }
-  else if(salty>6.2){ name="しょっぱいチャーハン"; cause="調味料が多め。喉が渇く味。"; }
-  else if(fl<42){ name="味うすチャーハン"; cause="味付けが物足りない。もう一振り。"; }
-  else if(seaAmt.garlic>=3&&total>=60){ name="にんにく爆弾チャーハン"; cause="にんにくの破壊力がすごい。"; }
-  else if(ingAmt.ebi>=2&&total>=62){ name="海老たっぷりチャーハン"; cause="プリプリのエビが主役。"; }
-  else if(ingAmt.chashu>=2&&total>=62){ name="チャーシューチャーハン"; cause="肉の旨みがご飯に回った。"; }
-  else if(total>=90){ name=ingAmt.egg>=2?"黄金チャーハン":"町中華の味"; cause="パラパラで香ばしい、文句なし。"; }
-  else if(total>=76){ name="パラパラチャーハン"; cause="米粒が立ってる。いい仕上がり。"; }
-  else if(total>=58){ name="おうちチャーハン"; cause="ほっとする味。もう少し振れば化ける。"; }
-  else if(para<35){ name="くっつきチャーハン"; cause="鍋返しが足りず、米が団子に。"; }
-  else { name="修行中チャーハン"; cause="火加減と鍋返し、次こそ決めよう。"; }
-
-  resultData={score:total,name:name,cause:cause};
+  resultData=res;
   $("resName").textContent=name;
   $("resCause").textContent=cause;
+  // 減点の内訳（いちばん響いた項目に worst クラス）
+  $("resBreak").innerHTML=ITEMS.map(function(it){
+    var m=res.minus[it.id];
+    return '<span class="chip'+(res.top===it.id?' worst':'')+'">'+it.s+' '+(m?'−'+m:'◎')+'</span>';
+  }).join("");
   // chips
   var chips="";
   ING.forEach(function(d){ if(ingAmt[d.id]>0) chips+='<span class="chip">'+ICONS[d.id]+d.nm+(ingAmt[d.id]===2?" 多め":"")+'</span>'; });
@@ -768,73 +882,112 @@ $("toCook").addEventListener("click",function(){
   initAudio(); assignBits();
   phase="dropping"; dropT=0; show("hud");
   para=4; done=0; burn=0; soggy=0; spilled=0; tosses=0; lastToss=0;
+  cookTime=0; heatSum=0; burnIdle=0; risk="";
   heat=55; updateHud(); sndDrop();
   toast("ジューッ！");
-  setTimeout(function(){ if(phase==="dropping"){ phase="cook"; cookStart=performance.now(); } },650);
+  setTimeout(function(){ if(phase==="dropping"){ phase="cook"; } },650);
 });
 $("againBtn").addEventListener("click",function(){
   sndTap(); phase="select"; show("select"); refreshGrids();
   para=0; done=0; burn=0; soggy=0; spilled=0;
 });
-$("finishBtn").addEventListener("click",function(){ finish(false); });
+$("finishBtn").addEventListener("click",function(){ finish(); });
 
-/* swipe to toss */
+/* 鍋返し: 下へ払う（払った速さ＝強さ）。指を離さず上下に往復しても1往復1回。タップは軽い鍋返し */
+var SWIPE=34, REARM=22; // px
 var pStart=null;
 cv.addEventListener("pointerdown",function(e){
   initAudio();
-  pStart={x:e.clientX,y:e.clientY,t:performance.now(),tossed:false};
+  if(pStart) return; // 2本目の指は無視
+  var t=performance.now();
+  pStart={id:e.pointerId,y0:e.clientY,t0:t,top:e.clientY,topT:t,low:e.clientY,lastY:e.clientY,lastT:t,armed:true,tossed:false};
+  try{ cv.setPointerCapture(e.pointerId); }catch(_){}
 });
 cv.addEventListener("pointermove",function(e){
-  if(!pStart||phase!=="cook") return;
-  var dy=e.clientY-pStart.y, dt=performance.now()-pStart.t;
-  if(dy>46 && dt<450){
-    var strength=clamp(dy/130,0.4,1.35);
-    toss(strength);
-    pStart={x:e.clientX,y:e.clientY,t:performance.now(),tossed:true};
+  var p=pStart;
+  if(!p||e.pointerId!==p.id||phase!=="cook") return;
+  var y=e.clientY, now=performance.now();
+  if(!p.armed){
+    p.low=Math.max(p.low,y);
+    if(p.low-y>REARM){ p.armed=true; p.top=y; p.topT=now; }
+  } else {
+    if(now-p.lastT>90){ p.top=p.lastY; p.topT=now-16; }       // 止まっていた指は、動き出しから測る
+    if(y<=p.top+3){ p.top=Math.min(p.top,y); p.topT=now; }
+    else if(now-p.topT>450){ p.top=y; p.topT=now; }           // ゆっくりなぞっただけ
+    else if(y-p.top>=SWIPE){
+      var v=(y-p.top)/Math.max(16,now-p.topT);                // px/ms
+      p.armed=false; p.tossed=true; p.low=y;
+      toss(clamp(0.6+v*0.5,0.65,1.3));
+    }
   }
+  p.lastY=y; p.lastT=now;
 });
-cv.addEventListener("pointerup",function(e){
-  if(pStart&&phase==="cook"&&!pStart.tossed&&performance.now()-pStart.t<260){
-    // tap on wok = gentle toss (accessibility / desktop)
-    var r=cv.getBoundingClientRect(), g=wokGeom();
-    if(Math.abs(e.clientX-r.left-g.cx)<g.rx && Math.abs(e.clientY-r.top-g.cy)<g.ry*2.2) toss(0.62);
-  }
+function pEnd(e){
+  var p=pStart;
+  if(!p||e.pointerId!==p.id) return;
   pStart=null;
-});
+  if(e.type==="pointerup"&&phase==="cook"&&!p.tossed&&performance.now()-p.t0<300&&p.y0-e.clientY<20){
+    var r=cv.getBoundingClientRect(), g=wokGeom();
+    if(Math.abs(e.clientX-r.left-g.cx)<g.rx && Math.abs(e.clientY-r.top-g.cy)<g.ry*2.2) toss(0.65);
+  }
+}
+cv.addEventListener("pointerup",pEnd);
+cv.addEventListener("pointercancel",pEnd);
 window.addEventListener("keydown",function(e){
   if(phase!=="cook") return;
-  if(e.code==="Space"){ e.preventDefault(); initAudio(); toss(0.95); }
+  if(e.code==="Space"){ e.preventDefault(); if(e.repeat) return; initAudio(); toss(0.95); }
   if(e.code==="ArrowUp"){ heat=clamp(heat+6,0,100); updateHud(); }
   if(e.code==="ArrowDown"){ heat=clamp(heat-6,0,100); updateHud(); }
-  if(e.code==="Enter") finish(false);
+  if(e.code==="Enter") finish();
 });
 
-/* knob */
+/* 火加減つまみ: 回した分だけ動く（触っただけでは飛ばない）。軽くタップすればその位置に合わせる */
 var knob=$("knob"), knobDrag=null;
-function knobSet(e){
-  var r=knob.getBoundingClientRect(), cx=r.left+r.width/2, cy=r.top+r.height/2;
-  var ang=Math.atan2(e.clientY-cy,e.clientX-cx)*180/Math.PI; // -180..180, 0=east
-  var deg=ang+90; if(deg>180)deg-=360; // 0=north, clockwise +
-  deg=clamp(deg,-135,135);
-  heat=(deg+135)/270*100;
-  updateHud();
+function knobPos(e){
+  var r=knob.getBoundingClientRect(), dx=e.clientX-r.left-r.width/2, dy=e.clientY-r.top-r.height/2;
+  return {deg:Math.atan2(dx,-dy)*180/Math.PI, far:Math.sqrt(dx*dx+dy*dy)>14}; // 0=上、時計回り+
 }
-knob.addEventListener("pointerdown",function(e){ initAudio(); knobDrag=true; knob.setPointerCapture(e.pointerId); knobSet(e); });
-knob.addEventListener("pointermove",function(e){ if(knobDrag) knobSet(e); });
-knob.addEventListener("pointerup",function(){ knobDrag=false; tone(520,0.07,"triangle",0.08); });
+knob.addEventListener("pointerdown",function(e){
+  initAudio(); if(knobDrag) return;
+  var p=knobPos(e);
+  knobDrag={id:e.pointerId,deg:p.deg,far:p.far,x:e.clientX,y:e.clientY,t:performance.now(),moved:false};
+  try{ knob.setPointerCapture(e.pointerId); }catch(_){}
+});
+knob.addEventListener("pointermove",function(e){
+  var k=knobDrag; if(!k||e.pointerId!==k.id) return;
+  if(!k.moved && Math.abs(e.clientX-k.x)+Math.abs(e.clientY-k.y)<5) return;
+  k.moved=true;
+  var p=knobPos(e);
+  if(p.far&&k.far){
+    var d=p.deg-k.deg; if(d>180)d-=360; if(d<-180)d+=360;
+    heat=clamp(heat+d/270*100,0,100); updateHud();
+  }
+  k.deg=p.deg; k.far=p.far;
+});
+function knobEnd(e){
+  var k=knobDrag; if(!k||e.pointerId!==k.id) return;
+  knobDrag=null;
+  if(e.type!=="pointerup") return;
+  var p=knobPos(e);
+  if(!k.moved&&performance.now()-k.t<300&&p.far&&Math.abs(p.deg)<=150){ heat=(clamp(p.deg,-135,135)+135)/270*100; updateHud(); }
+  tone(520,0.07,"triangle",0.08);
+}
+knob.addEventListener("pointerup",knobEnd);
+knob.addEventListener("pointercancel",knobEnd);
 knob.addEventListener("keydown",function(e){
-  if(e.code==="ArrowRight"||e.code==="ArrowUp"){ heat=clamp(heat+5,0,100); updateHud(); }
-  if(e.code==="ArrowLeft"||e.code==="ArrowDown"){ heat=clamp(heat-5,0,100); updateHud(); }
+  var d=(e.code==="ArrowRight"||e.code==="ArrowUp")?5:(e.code==="ArrowLeft"||e.code==="ArrowDown")?-5:0;
+  if(d){ e.preventDefault(); e.stopPropagation(); heat=clamp(heat+d,0,100); updateHud(); }
 });
 
 /* ============ main loop ============ */
-var lastFrame=performance.now();
+var lastFrame=performance.now(), grainAcc=0;
 function loop(now){
   var dt=Math.min((now-lastFrame)/1000,0.05); lastFrame=now;
   if(phase==="dropping") dropT=clamp(dropT+dt*1.7,0,1);
   wokLift*=Math.pow(0.0018,dt); if(wokLift<0.05)wokLift=0;
   wokTilt*=Math.pow(0.0018,dt);
-  stepGrains();
+  // 米粒は60分の1秒刻みで動かす（120Hzのスマホでも同じ速さ）
+  for(grainAcc+=dt; grainAcc>=1/60; grainAcc-=1/60) stepGrains();
   updateCook(dt);
   if((phase==="title"||phase==="result")&&Math.random()<0.10) spawnSteam(1);
   drawScene(now);
